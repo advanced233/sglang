@@ -483,6 +483,19 @@ decode 是访存瓶颈：每步要读一遍权重，再读一遍所有请求的 
 - 解释和理论值的差距来自哪里：scale 的加载、int → bf16 转换、INT4 的解包、RHT 的额外计算。
 - 汇总 M1 的结论：INT4 在 Qwen3 和 Llama 上的误差差异，以及 RHT 的作用。
 
+### M10 INT4 decode 的剩余瓶颈与 INT8 Tensor Core 方案（先预检）
+
+- **动机**（M4 实测，`results/a100-40g/20261128-223313/`）：KV 容量 3.76×，16k 最大并发的端到端吞吐只有 1.54×。拆开看：
+  - 并发 26 时纯 decode 吞吐约 740 tok/s（ITL 与服务日志两种算法一致），端到端只有 258 tok/s，粗估约 65% 的时间在 prefill（16k 输入、1k 输出，没开 mixed chunk）。这部分 KV 量化管不到，在评测里如实拆开报告。
+  - INT4 decode kernel 只用到峰值带宽的 49%（BF16 82%）；字节是 INT8 的一半，耗时只少 27%（141 vs 192 us）。按 3.2 的 roofline，并发 26 时每步约 12 ms 读权重、约 22 ms 读 KV，合计与实测 34.7 ms 吻合，其中约 9 ms 来自 kernel 低效。
+- **假设**：INT4 kernel 受逐元素反量化指令限制。若成立，把（旋转后的）Q 量化成 int8，用 INT8 Tensor Core 直接拿整数 K 算 QKᵀ，scale 和 zero-point 修正放到 score 上，K 侧反量化就从"每元素"变成"每 score"。这是 M3 设计第 4 步的备选，INT8 QKᵀ 的做法来自 SageAttention，这里用于消掉 decode 的 K 侧转换。Ampere 没有 FP8 Tensor Core 但有 INT8 Tensor Core，这也是在 Ampere 上选 INT 而不选 FP8 的硬件理由。
+- **预检**（[`stage4_m10_precheck_runbook.md`](stage4_m10_precheck_runbook.md)）：
+  1. 锁频 + ncu：INT4 kernel 在 765 MHz 下是否同比变慢；
+  2. oracle 消融（`benchmark/kv_lowbit/m10_decode_oracle.py`）：K 侧、V 侧、全部反量化去掉后的时间下限，以及实际 IMMA 方案的时间；
+  3. Q int8 的精度代价（`m10_q_int8_error.py`，Qwen3-8B 与 Llama-3.1-8B）；
+  4. 同一轮 BF16 / INT4 服务压测拆解（`m10_serve_breakdown.py`）。
+- **决策**（阈值是预设的，没有更强的依据）：`k_i8` 比 `base` 省下的时间不到 10%，就不做 IMMA，改做 tile / occupancy 调参（M3 设计第 5 步）；`int4kv_q8` 的 KL 超过 `int4kv` 的 1.2 倍，也不做。两项都通过，再把 `k_i8` 接入生产 kernel，验收看纯 decode 吞吐和 GSM8K / NIAH。
+
 ## 5. 实现顺序
 
 ```text
@@ -499,6 +512,8 @@ decode 是访存瓶颈：每步要读一遍权重，再读一遍所有请求的 
 阶段 3  M4 INT4                          A100-40G
    │
 阶段 4  M5 评测与 vLLM 对照、M9 分析      A100-40G
+   │
+阶段 4b M10 预检 → 视结果做 IMMA decode   A100-40G   ← stage4_m10_precheck_runbook.md
    │
 阶段 5  M7 → M8，按时间决定
 ```
