@@ -1,0 +1,5 @@
+==PROF== Connected to process 1735895 ($KVQ_WORK/envs/sglang/bin/python3.12)
+==PROF== Profiling "_fwd_grouped_kernel_stage1_int4" - 0: 0%....50%....100% - 47 passes
+==PROF== Profiling "_fwd_kernel_stage2_int4_rht" - 1: 0%....50%....100% - 47 passes
+==PROF== Disconnected from process 1735895
+==PROF== Report: $KVQ_WORK/outputs/m10/20261212-134155/oracle/ncu/production.ncu-rep

@@ -1,0 +1,609 @@
+
+EnvironmentNameNotFound: Could not find conda environment: 20261212-134155
+You can list all discoverable environments with `conda info --envs`.
+
+
+................................                                         [100%]
+=============================== warnings summary ===============================
+../../envs/sglang/lib/python3.12/site-packages/_pytest/config/__init__.py:1636
+  $KVQ_WORK/envs/sglang/lib/python3.12/site-packages/_pytest/config/__init__.py:1636: PytestConfigWarning: Unknown config option: asyncio_mode
+  
+    self._warn_or_fail_if_strict(f"Unknown config option: {key}\n")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+32 passed, 1 warning in 72.07s (0:01:12)
+# M3.0 decode-attention kernel diagnosis
+
+- GPU NVIDIA A100-PCIE-40GB, driver 550.127.05, power limit 250.00 W; peak used for %: 1555 GB/s
+- SGLang `c190683f7084`; ncu Version 2024.1.0.0 (build 33681293) (public-release)
+- sglang env: torch 2.14.1 (CUDA 13.0), triton 3.8.0, vllm None, sglang 0.0.0.dev0
+- Shape: 6 seqs x 16384 tokens, Q/KV heads 32/8, head_dim 128
+- Timing: CUDA graph replay of the whole op (all kernels), triton do_bench with a cold L2; GB/s counts the KV bytes as stored (data plus scales).
+
+## Timing
+
+| config | KV MB | op us (median) | GB/s | % of peak | % of ref-sum | speed vs sglang-bf16 | cos vs fp32 | SM MHz | power cap | notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| sglang-bf16 | 403 | 315.4 | 1277 | 82% | - | 1.00x | 0.999998 | 1410 | 40% | kv_splits=[8] |
+| sglang-int8 | 208 | 191.5 | 1084 | 70% | - | 1.65x | 0.999955 | 1410 | 17% | kv_splits=[8], convert=magic, block_n=128, num_warps=4, num_stages=3 |
+| sglang-int4 | 107 | 141.3 | 757 | 49% | - | 2.23x | 0.989388 | 1410 | 0% | kv_splits=[8], convert=magic, block_n=256, num_warps=4, num_stages=2 |
+
+## Nsight Compute (one call, --set full, clocks locked to base)
+
+| config | kernel | grid | us | DRAM % | DRAM read MB | L2 hit % | SM % | occupancy % | regs | sectors/ld req | top stalls (cycles per issue) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| sglang-bf16 | _fwd_grouped_kernel_stage1 | 384 | 322.3 | 81 | 404 | 25 | 25 | 22 | 72 | 8.5 | long_scoreboard 6.4, short_scoreboard 2.5, wait 2.3, selected 1.0 |
+| sglang-bf16 | _fwd_kernel_stage2 | 192 | 12.3 | 4 | 1 | 19 | 7 | 11 | 27 | 2.3 | long_scoreboard 11.0, imc_miss 2.2, wait 2.1, selected 1.0 |
+| sglang-int8 | _fwd_grouped_kernel_stage1_int8 | 384 | 257.5 | 53 | 209 | 32 | 41 | 11 | 255 | 12.1 | long_scoreboard 1.0, selected 1.0, wait 0.8, not_selected 0.3 |
+| sglang-int8 | _fwd_kernel_stage2 | 192 | 12.3 | 4 | 1 | 19 | 7 | 11 | 27 | 2.3 | long_scoreboard 10.9, imc_miss 2.2, wait 2.1, selected 1.0 |
+| sglang-int4 | _fwd_grouped_kernel_stage1_int4 | 384 | 196.0 | 37 | 109 | 42 | 43 | 11 | 255 | 13.4 | selected 1.0, wait 0.8, long_scoreboard 0.6, not_selected 0.3 |
+| sglang-int4 | _fwd_kernel_stage2_int4_rht | 12 | 18.1 | 3 | 1 | 31 | 1 | 6 | 72 | 12.4 | long_scoreboard 3.8, wait 1.4, selected 1.0, barrier 0.5 |
+
+## Main-kernel instruction mix (SASS)
+
+| config | kernel | warp instructions | global loads by opcode | top opcodes (share of executed) |
+|---|---|---:|---|---|
+| sglang-bf16 | _fwd_grouped_kernel_stage1 | 26,559,744 | LDG.E 4,608, LDG.E.128 1,536, LDG.E.64 798,720, LDGDEPBAR 199,680, LDGSTS.E.BYPASS.128 798,720 | FMUL 13%, IMAD 6%, HMMA.16816.F32.BF16 6%, FADD 6%, LDSM.16.M88.4 5%, SHFL.BFLY 5%, IADD3 4%, NOP 4%, FMNMX 3%, LEA 3% |
+| sglang-int8 | _fwd_grouped_kernel_stage1_int8 | 34,749,696 | LDG.E 4,608, LDG.E.128 1,536, LDGDEPBAR 132,096, LDGSTS.E 52,224, LDGSTS.E.64 445,440, LDGSTS.E.BYPASS.128 208,896 | PRMT 16%, LDS.U8 9%, HADD2 9%, IMAD.MOV.U32 8%, FMUL 6%, LOP3.LUT 6%, LDS.64 5%, HMMA.16816.F32 5%, IMAD 4%, SEL 4% |
+| sglang-int4 | _fwd_grouped_kernel_stage1_int4 | 28,061,952 | LDG.E 4,608, LDG.E.128 26,112, LDG.E.64 27,648, LDGDEPBAR 55,296, LDGSTS.E 55,296, LDGSTS.E.64 221,184, LDGSTS.E.BYPASS.128 110,592 | PRMT 15%, LOP3.LUT 8%, IMAD.MOV.U32 8%, FMUL 7%, LDS.U8 6%, HADD2 6%, HMMA.16816.F32 6%, HFMA2 6%, FADD 4%, IADD3 3% |
+
+
+# M10 pre-check: INT4 decode dequantization oracle
+
+- GPU NVIDIA A100-PCIE-40GB; torch 2.14.1+cu130, triton 3.8.0; SGLang `c190683f7084`
+- Shape: m3_kernel_diag default (6 seqs x 16384 tokens, 32/8 heads, head_dim 128), 8 KV splits; CUDA graph replay, cold L2 (do_bench flush).
+- `production` calls decode_attention_fwd_int4; `base` is the trimmed copy and must show max |diff| = 0 against it.
+- `*_raw` variants are numerically meaningless time floors.
+
+## All runs
+
+| variant | K | V | tile | us (median) | GB/s | % of peak | vs base@256x2 | cos vs fp32 | rel err | max abs diff vs production | status |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| production | - | - | 256x2 | 140.3 | 762 | 49% | 1.00x | 0.989388 | 0.14680 | - | ok |
+| base | fp16 | fp16 | 256x2 | 140.3 | 762 | 49% | 1.00x | 0.989388 | 0.14680 | 0 | ok |
+| base | fp16 | fp16 | 128x2 | 153.6 | 696 | 45% | 0.91x | 0.989387 | 0.14681 | 0.000244 | ok |
+| base | fp16 | fp16 | 128x3 | 146.4 | 730 | 47% | 0.96x | 0.989387 | 0.14681 | 0.000244 | ok |
+| k_i8 | i8 | fp16 | 256x2 | 135.2 | 791 | 51% | 1.04x | 0.989367 | 0.14695 | 0.000488 | ok |
+| k_i8 | i8 | fp16 | 128x2 | 150.5 | 711 | 46% | 0.93x | 0.989364 | 0.14697 | 0.000488 | ok |
+| k_i8 | i8 | fp16 | 128x3 | 142.3 | 751 | 48% | 0.99x | 0.989364 | 0.14697 | 0.000488 | ok |
+| k_i8_cast | i8_cast | fp16 | 256x2 | 156.7 | 683 | 44% | 0.90x | 0.989367 | 0.14695 | 0.000488 | ok |
+| k_i8_cast | i8_cast | fp16 | 128x2 | 169.0 | 633 | 41% | 0.83x | 0.989364 | 0.14697 | 0.000488 | ok |
+| k_i8_cast | i8_cast | fp16 | 128x3 | 158.7 | 674 | 43% | 0.88x | 0.989364 | 0.14697 | 0.000488 | ok |
+| k_i8_raw | i8_raw | fp16 | 256x2 | 134.1 | 797 | 51% | 1.05x | 0.011479 | 72.16998 | 4.64 | ok |
+| k_i8_raw | i8_raw | fp16 | 128x2 | 148.5 | 720 | 46% | 0.94x | 0.011478 | 72.16763 | 4.64 | ok |
+| k_i8_raw | i8_raw | fp16 | 128x3 | 139.3 | 768 | 49% | 1.01x | 0.011478 | 72.16763 | 4.64 | ok |
+| v_i8 | fp16 | i8 | 256x2 | 144.4 | 741 | 48% | 0.97x | 0.988754 | 0.15122 | 0.00317 | ok |
+| v_i8 | fp16 | i8 | 128x2 | 154.6 | 692 | 44% | 0.91x | 0.988807 | 0.15086 | 0.00287 | ok |
+| v_i8 | fp16 | i8 | 128x3 | 148.5 | 720 | 46% | 0.94x | 0.988807 | 0.15086 | 0.00287 | ok |
+| kv_i8 | i8 | i8 | 256x2 | 138.2 | 774 | 50% | 1.01x | 0.988694 | 0.15165 | 0.00311 | ok |
+| kv_i8 | i8 | i8 | 128x2 | 149.5 | 715 | 46% | 0.94x | 0.988777 | 0.15108 | 0.00269 | ok |
+| kv_i8 | i8 | i8 | 128x3 | 140.3 | 762 | 49% | 1.00x | 0.988777 | 0.15108 | 0.00269 | ok |
+| kv_i8_raw | i8_raw | i8_raw | 256x2 | 131.1 | 816 | 52% | 1.07x | -0.000530 | 2321.47949 | 272 | ok |
+| kv_i8_raw | i8_raw | i8_raw | 128x2 | 126.0 | 849 | 55% | 1.11x | -0.000535 | 2321.60840 | 272 | ok |
+| kv_i8_raw | i8_raw | i8_raw | 128x3 | 126.0 | 849 | 55% | 1.11x | -0.000535 | 2321.60840 | 272 | ok |
+
+## Best tile per variant
+
+| variant | tile | us | vs base (best tile) |
+|---|---|---:|---:|
+| production | 256x2 | 140.3 | 1.00x |
+| base | 256x2 | 140.3 | 1.00x |
+| k_i8 | 256x2 | 135.2 | 1.04x |
+| k_i8_cast | 256x2 | 156.7 | 0.90x |
+| k_i8_raw | 256x2 | 134.1 | 1.05x |
+| v_i8 | 256x2 | 144.4 | 0.97x |
+| kv_i8 | 256x2 | 138.2 | 1.01x |
+| kv_i8_raw | 128x2 | 126.0 | 1.11x |
+
+## Headroom (best tiles, share of base time removed)
+
+- K side, proposed method (`k_i8`): 4%; PTX-free unpack (`k_i8_cast`): -12%
+- K side, floor (`k_i8_raw`): 4%
+- V side (`v_i8`): -3%; both (`kv_i8`): 1%
+- All dequantization removed (`kv_i8_raw`): 10%
+
+## Nsight Compute (one call, --set full, clocks locked to base)
+
+| variant | kernel | us | DRAM % | SM % | occupancy % | regs | top stalls (cycles per issue) |
+|---|---|---:|---:|---:|---:|---:|---|
+| base | _oracle_stage1_int4 | 197.2 | 36 | 43 | 11 | 255 | selected 1.0, wait 0.8, long_scoreboard 0.6, not_selected 0.3 |
+| base | _fwd_kernel_stage2_int4_rht | 17.8 | 3 | 1 | 6 | 72 | long_scoreboard 3.5, wait 1.4, selected 1.0, barrier 0.6 |
+| k_i8 | _oracle_stage1_int4 | 183.7 | 39 | 41 | 11 | 255 | selected 1.0, wait 0.8, long_scoreboard 0.8, short_scoreboard 0.3 |
+| k_i8 | _fwd_kernel_stage2_int4_rht | 17.7 | 3 | 1 | 6 | 72 | long_scoreboard 3.6, wait 1.4, selected 1.0, barrier 0.5 |
+| kv_i8_raw | _oracle_stage1_int4 | 155.8 | 46 | 41 | 20 | 128 | wait 1.5, long_scoreboard 1.3, mio_throttle 1.2, selected 1.0 |
+| kv_i8_raw | _fwd_kernel_stage2_int4_rht | 17.9 | 3 | 1 | 6 | 72 | long_scoreboard 3.8, wait 1.4, selected 1.0, barrier 0.6 |
+| production | _fwd_grouped_kernel_stage1_int4 | 196.7 | 37 | 43 | 11 | 255 | selected 1.0, wait 0.8, long_scoreboard 0.6, not_selected 0.3 |
+| production | _fwd_kernel_stage2_int4_rht | 18.0 | 3 | 1 | 6 | 72 | long_scoreboard 3.7, wait 1.4, selected 1.0, barrier 0.5 |
+
+| variant | Stage 1 warp instructions | top opcodes (share of executed) |
+|---|---:|---|
+| base | 28,061,952 | PRMT 15%, LOP3.LUT 8%, IMAD.MOV.U32 8%, FMUL 7%, LDS.U8 6%, HADD2 6%, HMMA.16816.F32 6%, HFMA2 6%, FADD 4%, IADD3 3%, LDS.64 3%, FFMA 2% |
+| k_i8 | 24,731,904 | PRMT 11%, FMUL 10%, LOP3.LUT 9%, LDS.U8 6%, IMAD.MOV.U32 6%, FADD 5%, IADD3 4%, HADD2 3%, HFMA2 3%, HMMA.16816.F32 3%, LDS.64 3%, FFMA 2% |
+| kv_i8_raw | 19,265,280 | FMUL 12%, LDS.U8 8%, PRMT 7%, FFMA 7%, FADD 5%, LOP3.LUT 5%, IADD3 5%, SEL 3%, ISETP.GE.AND 3%, FSEL 2%, FMNMX 2%, FSETP.GE.AND 2% |
+| production | 28,061,952 | PRMT 15%, LOP3.LUT 8%, IMAD.MOV.U32 8%, FMUL 7%, LDS.U8 6%, HADD2 6%, HMMA.16816.F32 6%, HFMA2 6%, FADD 4%, IADD3 3%, LDS.64 3%, FFMA 2% |
+
+Loading weights:   0%|          | 0/399 [00:00<?, ?it/s]
+Loading weights:   0%|          | 1/399 [00:04<32:43,  4.93s/it]
+Loading weights:   1%|          | 2/399 [00:10<36:11,  5.47s/it]
+Loading weights:   1%|          | 3/399 [00:11<20:47,  3.15s/it]
+Loading weights:   1%|▏         | 5/399 [00:11<09:45,  1.49s/it]
+Loading weights:   2%|▏         | 6/399 [00:12<09:02,  1.38s/it]
+Loading weights:   2%|▏         | 9/399 [00:12<04:08,  1.57it/s]
+Loading weights:   3%|▎         | 11/399 [00:13<03:12,  2.02it/s]
+Loading weights:   4%|▍         | 15/399 [00:13<01:59,  3.20it/s]
+Loading weights:   4%|▍         | 16/399 [00:14<02:04,  3.08it/s]
+Loading weights:   4%|▍         | 17/399 [00:14<02:10,  2.93it/s]
+Loading weights:   5%|▌         | 21/399 [00:14<01:14,  5.10it/s]
+Loading weights:   6%|▌         | 22/399 [00:14<01:10,  5.32it/s]
+Loading weights:   7%|▋         | 26/399 [00:15<00:56,  6.59it/s]
+Loading weights:   7%|▋         | 27/399 [00:15<01:09,  5.35it/s]
+Loading weights:   7%|▋         | 28/399 [00:16<01:22,  4.49it/s]
+Loading weights:   8%|▊         | 32/399 [00:16<00:49,  7.35it/s]
+Loading weights:   9%|▊         | 34/399 [00:16<00:43,  8.37it/s]
+Loading weights:   9%|▉         | 37/399 [00:16<00:47,  7.67it/s]
+Loading weights:  10%|▉         | 39/399 [00:17<01:11,  5.04it/s]
+Loading weights:  11%|█         | 43/399 [00:17<00:48,  7.36it/s]
+Loading weights:  11%|█▏        | 45/399 [00:18<00:43,  8.12it/s]
+Loading weights:  12%|█▏        | 47/399 [00:18<00:41,  8.56it/s]
+Loading weights:  12%|█▏        | 49/399 [00:19<01:14,  4.67it/s]
+Loading weights:  13%|█▎        | 50/399 [00:19<01:33,  3.75it/s]
+Loading weights:  14%|█▎        | 54/399 [00:20<00:59,  5.75it/s]
+Loading weights:  14%|█▍        | 55/399 [00:20<01:01,  5.55it/s]
+Loading weights:  15%|█▍        | 59/399 [00:20<00:56,  5.98it/s]
+Loading weights:  15%|█▌        | 60/399 [00:21<01:14,  4.53it/s]
+Loading weights:  15%|█▌        | 61/399 [00:22<01:34,  3.59it/s]
+Loading weights:  16%|█▋        | 65/399 [00:22<00:57,  5.85it/s]
+Loading weights:  17%|█▋        | 67/399 [00:22<00:49,  6.69it/s]
+Loading weights:  18%|█▊        | 70/399 [00:23<00:54,  6.04it/s]
+Loading weights:  18%|█▊        | 71/399 [00:23<01:11,  4.60it/s]
+Loading weights:  18%|█▊        | 72/399 [00:24<01:32,  3.54it/s]
+Loading weights:  19%|█▉        | 76/399 [00:24<00:55,  5.80it/s]
+Loading weights:  19%|█▉        | 77/399 [00:24<00:56,  5.70it/s]
+Loading weights:  20%|██        | 81/399 [00:25<00:51,  6.15it/s]
+Loading weights:  21%|██        | 82/399 [00:25<01:11,  4.45it/s]
+Loading weights:  21%|██        | 83/399 [00:26<01:31,  3.44it/s]
+Loading weights:  22%|██▏       | 87/399 [00:26<00:54,  5.74it/s]
+Loading weights:  22%|██▏       | 89/399 [00:26<00:48,  6.40it/s]
+Loading weights:  23%|██▎       | 92/399 [00:27<00:52,  5.82it/s]
+Loading weights:  23%|██▎       | 93/399 [00:27<01:07,  4.50it/s]
+Loading weights:  24%|██▎       | 94/399 [00:28<01:25,  3.58it/s]
+Loading weights:  25%|██▍       | 98/399 [00:28<00:52,  5.79it/s]
+Loading weights:  25%|██▌       | 100/399 [00:29<01:08,  4.35it/s]
+Loading weights:  26%|██▌       | 103/399 [00:30<01:04,  4.61it/s]
+Loading weights:  26%|██▌       | 104/399 [00:30<01:16,  3.85it/s]
+Loading weights:  26%|██▋       | 105/399 [00:31<01:29,  3.27it/s]
+Loading weights:  27%|██▋       | 109/399 [00:31<01:02,  4.64it/s]
+Loading weights:  29%|██▊       | 114/399 [00:32<00:46,  6.19it/s]
+Loading weights:  29%|██▉       | 115/399 [00:32<00:54,  5.22it/s]
+Loading weights:  29%|██▉       | 116/399 [00:33<01:04,  4.41it/s]
+Loading weights:  30%|███       | 120/399 [00:33<00:45,  6.12it/s]
+Loading weights:  31%|███▏      | 125/399 [00:33<00:36,  7.57it/s]
+Loading weights:  32%|███▏      | 126/399 [00:34<00:45,  6.04it/s]
+Loading weights:  32%|███▏      | 127/399 [00:34<00:54,  4.99it/s]
+Loading weights:  33%|███▎      | 131/399 [00:34<00:35,  7.57it/s]
+Loading weights:  33%|███▎      | 133/399 [00:34<00:30,  8.60it/s]
+Loading weights:  34%|███▍      | 136/399 [00:35<00:33,  7.83it/s]
+Loading weights:  35%|███▍      | 138/399 [00:36<00:51,  5.10it/s]
+Loading weights:  36%|███▌      | 142/399 [00:36<00:34,  7.50it/s]
+Loading weights:  36%|███▌      | 144/399 [00:36<00:30,  8.46it/s]
+Loading weights:  37%|███▋      | 147/399 [00:36<00:31,  7.89it/s]
+Loading weights:  37%|███▋      | 149/399 [00:37<00:48,  5.16it/s]
+Loading weights:  38%|███▊      | 153/399 [00:38<00:33,  7.40it/s]
+Loading weights:  39%|███▉      | 155/399 [00:38<00:29,  8.34it/s]
+Loading weights:  40%|███▉      | 158/399 [00:38<00:30,  7.82it/s]
+Loading weights:  40%|████      | 160/399 [00:39<00:48,  4.95it/s]
+Loading weights:  41%|████      | 164/399 [00:39<00:36,  6.49it/s]
+Loading weights:  42%|████▏     | 169/399 [00:40<00:29,  7.86it/s]
+Loading weights:  43%|████▎     | 171/399 [00:41<00:41,  5.51it/s]
+Loading weights:  44%|████▍     | 175/399 [00:41<00:29,  7.47it/s]
+Loading weights:  44%|████▍     | 177/399 [00:41<00:26,  8.30it/s]
+Loading weights:  45%|████▌     | 180/399 [00:41<00:28,  7.81it/s]
+Loading weights:  46%|████▌     | 182/399 [00:42<00:41,  5.23it/s]
+Loading weights:  47%|████▋     | 186/399 [00:42<00:28,  7.44it/s]
+Loading weights:  47%|████▋     | 188/399 [00:42<00:25,  8.25it/s]
+Loading weights:  48%|████▊     | 191/399 [00:44<00:44,  4.63it/s]
+Loading weights:  48%|████▊     | 193/399 [00:44<00:46,  4.40it/s]
+Loading weights:  49%|████▉     | 197/399 [00:44<00:32,  6.23it/s]
+Loading weights:  50%|████▉     | 199/399 [00:45<00:29,  6.84it/s]
+Loading weights:  51%|█████     | 202/399 [00:45<00:29,  6.70it/s]
+Loading weights:  51%|█████     | 203/399 [00:46<00:44,  4.43it/s]
+Loading weights:  51%|█████     | 204/399 [00:46<00:49,  3.96it/s]
+Loading weights:  52%|█████▏    | 208/399 [00:46<00:29,  6.56it/s]
+Loading weights:  53%|█████▎    | 210/399 [00:47<00:24,  7.62it/s]
+Loading weights:  53%|█████▎    | 213/399 [00:47<00:25,  7.26it/s]
+Loading weights:  54%|█████▍    | 215/399 [00:48<00:45,  4.04it/s]
+Loading weights:  55%|█████▍    | 219/399 [00:48<00:29,  6.16it/s]
+Loading weights:  55%|█████▌    | 221/399 [00:48<00:25,  7.07it/s]
+Loading weights:  56%|█████▌    | 224/399 [00:49<00:25,  6.88it/s]
+Loading weights:  57%|█████▋    | 226/399 [00:50<00:36,  4.79it/s]
+Loading weights:  57%|█████▋    | 229/399 [00:50<00:26,  6.42it/s]
+Loading weights:  58%|█████▊    | 231/399 [00:50<00:30,  5.46it/s]
+Loading weights:  59%|█████▉    | 235/399 [00:51<00:26,  6.23it/s]
+Loading weights:  59%|█████▉    | 236/399 [00:51<00:31,  5.17it/s]
+Loading weights:  59%|█████▉    | 237/399 [00:52<00:41,  3.87it/s]
+Loading weights:  60%|██████    | 241/399 [00:52<00:24,  6.36it/s]
+Loading weights:  61%|██████    | 243/399 [00:52<00:21,  7.39it/s]
+Loading weights:  62%|██████▏   | 246/399 [00:53<00:21,  7.12it/s]
+Loading weights:  62%|██████▏   | 248/399 [00:54<00:31,  4.85it/s]
+Loading weights:  63%|██████▎   | 252/399 [00:54<00:22,  6.51it/s]
+Loading weights:  64%|██████▍   | 257/399 [00:54<00:18,  7.86it/s]
+Loading weights:  65%|██████▍   | 258/399 [00:55<00:22,  6.40it/s]
+Loading weights:  65%|██████▍   | 259/399 [00:55<00:26,  5.30it/s]
+Loading weights:  66%|██████▌   | 263/399 [00:55<00:18,  7.18it/s]
+Loading weights:  67%|██████▋   | 268/399 [00:56<00:15,  8.53it/s]
+Loading weights:  67%|██████▋   | 269/399 [00:56<00:19,  6.78it/s]
+Loading weights:  68%|██████▊   | 270/399 [00:57<00:23,  5.43it/s]
+Loading weights:  69%|██████▊   | 274/399 [00:57<00:15,  8.12it/s]
+Loading weights:  69%|██████▉   | 276/399 [00:57<00:14,  8.25it/s]
+Loading weights:  70%|██████▉   | 279/399 [00:58<00:16,  7.18it/s]
+Loading weights:  70%|███████   | 280/399 [00:58<00:22,  5.18it/s]
+Loading weights:  70%|███████   | 281/399 [00:59<00:29,  3.94it/s]
+Loading weights:  71%|███████▏  | 285/399 [00:59<00:18,  6.02it/s]
+Loading weights:  72%|███████▏  | 287/399 [00:59<00:16,  6.78it/s]
+Loading weights:  72%|███████▏  | 289/399 [01:00<00:20,  5.35it/s]
+Loading weights:  73%|███████▎  | 291/399 [01:00<00:23,  4.63it/s]
+Loading weights:  73%|███████▎  | 292/399 [01:01<00:29,  3.67it/s]
+Loading weights:  74%|███████▍  | 296/399 [01:01<00:17,  6.02it/s]
+Loading weights:  74%|███████▍  | 297/399 [01:01<00:17,  5.93it/s]
+Loading weights:  75%|███████▌  | 301/399 [01:02<00:14,  6.65it/s]
+Loading weights:  76%|███████▌  | 302/399 [01:03<00:26,  3.67it/s]
+Loading weights:  76%|███████▌  | 303/399 [01:03<00:30,  3.13it/s]
+Loading weights:  77%|███████▋  | 307/399 [01:04<00:17,  5.22it/s]
+Loading weights:  77%|███████▋  | 309/399 [01:04<00:14,  6.03it/s]
+Loading weights:  78%|███████▊  | 312/399 [01:04<00:15,  5.72it/s]
+Loading weights:  78%|███████▊  | 313/399 [01:05<00:18,  4.57it/s]
+Loading weights:  79%|███████▊  | 314/399 [01:05<00:21,  3.95it/s]
+Loading weights:  80%|███████▉  | 318/399 [01:05<00:12,  6.65it/s]
+Loading weights:  80%|████████  | 320/399 [01:06<00:10,  7.70it/s]
+Loading weights:  81%|████████  | 323/399 [01:06<00:10,  7.25it/s]
+Loading weights:  81%|████████  | 324/399 [01:07<00:13,  5.47it/s]
+Loading weights:  81%|████████▏ | 325/399 [01:07<00:16,  4.44it/s]
+Loading weights:  82%|████████▏ | 329/399 [01:07<00:09,  7.40it/s]
+Loading weights:  83%|████████▎ | 331/399 [01:07<00:08,  8.38it/s]
+Loading weights:  84%|████████▎ | 334/399 [01:08<00:11,  5.43it/s]
+Loading weights:  84%|████████▍ | 335/399 [01:09<00:21,  2.95it/s]
+Loading weights:  84%|████████▍ | 336/399 [01:10<00:22,  2.86it/s]
+Loading weights:  85%|████████▌ | 340/399 [01:10<00:11,  5.03it/s]
+Loading weights:  86%|████████▌ | 342/399 [01:10<00:09,  6.11it/s]
+Loading weights:  86%|████████▋ | 345/399 [01:11<00:08,  6.26it/s]
+Loading weights:  87%|████████▋ | 347/399 [01:11<00:11,  4.43it/s]
+Loading weights:  88%|████████▊ | 351/399 [01:12<00:07,  6.71it/s]
+Loading weights:  88%|████████▊ | 353/399 [01:13<00:10,  4.31it/s]
+Loading weights:  89%|████████▉ | 356/399 [01:13<00:08,  4.84it/s]
+Loading weights:  89%|████████▉ | 357/399 [01:13<00:09,  4.34it/s]
+Loading weights:  90%|████████▉ | 358/399 [01:14<00:10,  3.80it/s]
+Loading weights:  91%|█████████ | 362/399 [01:14<00:05,  6.23it/s]
+Loading weights:  91%|█████████ | 363/399 [01:14<00:05,  6.39it/s]
+Loading weights:  92%|█████████▏| 367/399 [01:15<00:05,  5.46it/s]
+Loading weights:  92%|█████████▏| 369/399 [01:16<00:05,  5.24it/s]
+Loading weights:  93%|█████████▎| 373/399 [01:16<00:03,  6.80it/s]
+Loading weights:  94%|█████████▍| 377/399 [01:16<00:02,  7.34it/s]
+Loading weights:  95%|█████████▍| 379/399 [01:17<00:03,  6.11it/s]
+Loading weights:  95%|█████████▌| 380/399 [01:17<00:04,  4.67it/s]
+Loading weights:  96%|█████████▌| 384/399 [01:18<00:02,  6.78it/s]
+Loading weights:  97%|█████████▋| 386/399 [01:18<00:01,  7.19it/s]
+Loading weights:  97%|█████████▋| 388/399 [01:18<00:01,  5.65it/s]
+Loading weights:  98%|█████████▊| 390/399 [01:19<00:01,  5.00it/s]
+Loading weights:  98%|█████████▊| 391/399 [01:20<00:02,  3.94it/s]
+Loading weights:  99%|█████████▉| 395/399 [01:20<00:00,  6.19it/s]
+Loading weights:  99%|█████████▉| 397/399 [01:20<00:00,  7.01it/s]
+Loading weights: 100%|██████████| 399/399 [01:20<00:00,  4.96it/s]
+[transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (1183723 > 131072). Running this sequence through the model will result in indexing errors
+prefix 4096
+  prefix 4096 sample 0: 6.9s
+  prefix 4096 sample 1: 3.7s
+  prefix 4096 sample 2: 3.7s
+  prefix 4096 sample 3: 3.7s
+  prefix 4096 sample 4: 3.7s
+  prefix 4096 sample 5: 3.7s
+  prefix 4096 sample 6: 3.7s
+  prefix 4096 sample 7: 3.7s
+prefix 16384
+  prefix 16384 sample 0: 16.4s
+  prefix 16384 sample 1: 16.5s
+  prefix 16384 sample 2: 16.5s
+  prefix 16384 sample 3: 16.6s
+# M10 Q-int8 error: qwen3-8b
+
+- Model `~/codex-work/myproject/CommitKV/models/Qwen3-8B`; NVIDIA A100-PCIE-40GB; torch 2.14.1+cu130, transformers 5.19.0
+- Corpus: 203 files, 1183723 tokens; last 128 positions scored per window
+- Every layer reads quantize-dequantize Q/K/V (whole window, chunk_q-like); KL is KL(bf16 || scheme) of the next-token distribution.
+
+## Prefix 4096 (8 windows)
+
+| scheme | KL mean | KL max | top-1 agree | dNLL |
+|---|---:|---:|---:|---:|
+| q8 | 0.000525 | 0.0166 | 99.71% | -0.0005 |
+| int8kv | 0.00114 | 0.106 | 99.32% | +0.0001 |
+| int8kv_q8 | 0.00149 | 0.26 | 99.61% | +0.0049 |
+| int4kv | 0.0158 | 0.49 | 97.36% | -0.0093 |
+| int4kv_q8 | 0.0153 | 0.559 | 96.78% | -0.0018 |
+| int4kv_q8_norot | 0.0184 | 0.831 | 96.39% | +0.0060 |
+
+- `int8kv_q8` / `int8kv` KL = 1.31x; `int4kv_q8` / `int4kv` KL = 0.96x
+
+## Prefix 16384 (4 windows)
+
+| scheme | KL mean | KL max | top-1 agree | dNLL |
+|---|---:|---:|---:|---:|
+| q8 | 0.000801 | 0.0242 | 98.83% | -0.0009 |
+| int8kv | 0.00511 | 1.38 | 98.44% | +0.0015 |
+| int8kv_q8 | 0.00229 | 0.09 | 98.63% | -0.0004 |
+| int4kv | 0.0544 | 9.32 | 94.34% | +0.0081 |
+| int4kv_q8 | 0.0541 | 8.84 | 92.58% | +0.0027 |
+| int4kv_q8_norot | 0.0564 | 9.2 | 92.38% | +0.0140 |
+
+- `int8kv_q8` / `int8kv` KL = 0.45x; `int4kv_q8` / `int4kv` KL = 0.99x
+
+
+Loading weights:   0%|          | 0/291 [00:00<?, ?it/s]
+Loading weights:   0%|          | 1/291 [00:06<32:26,  6.71s/it]
+Loading weights:   1%|          | 2/291 [00:13<31:28,  6.54s/it]
+Loading weights:   1%|▏         | 4/291 [00:13<12:49,  2.68s/it]
+Loading weights:   2%|▏         | 5/291 [00:14<09:54,  2.08s/it]
+Loading weights:   2%|▏         | 6/291 [00:15<07:50,  1.65s/it]
+Loading weights:   3%|▎         | 9/291 [00:15<03:34,  1.31it/s]
+Loading weights:   3%|▎         | 10/291 [00:15<02:59,  1.56it/s]
+Loading weights:   4%|▍         | 13/291 [00:16<02:06,  2.20it/s]
+Loading weights:   5%|▍         | 14/291 [00:17<02:17,  2.01it/s]
+Loading weights:   5%|▌         | 15/291 [00:17<02:29,  1.85it/s]
+Loading weights:   6%|▌         | 18/291 [00:18<01:28,  3.09it/s]
+Loading weights:   7%|▋         | 19/291 [00:18<01:21,  3.33it/s]
+Loading weights:   8%|▊         | 22/291 [00:19<01:21,  3.29it/s]
+Loading weights:   8%|▊         | 23/291 [00:19<01:37,  2.75it/s]
+Loading weights:   8%|▊         | 24/291 [00:20<01:56,  2.30it/s]
+Loading weights:   9%|▉         | 27/291 [00:20<01:12,  3.62it/s]
+Loading weights:  10%|▉         | 28/291 [00:21<01:08,  3.81it/s]
+Loading weights:  11%|█         | 31/291 [00:21<01:06,  3.93it/s]
+Loading weights:  11%|█         | 32/291 [00:22<01:25,  3.02it/s]
+Loading weights:  11%|█▏        | 33/291 [00:23<01:44,  2.47it/s]
+Loading weights:  12%|█▏        | 36/291 [00:23<01:05,  3.87it/s]
+Loading weights:  13%|█▎        | 37/291 [00:23<01:03,  4.00it/s]
+Loading weights:  14%|█▎        | 40/291 [00:24<01:03,  3.95it/s]
+Loading weights:  14%|█▍        | 41/291 [00:25<01:32,  2.71it/s]
+Loading weights:  14%|█▍        | 42/291 [00:26<01:48,  2.29it/s]
+Loading weights:  15%|█▌        | 45/291 [00:26<01:08,  3.61it/s]
+Loading weights:  16%|█▌        | 46/291 [00:26<01:09,  3.51it/s]
+Loading weights:  17%|█▋        | 49/291 [00:27<01:02,  3.90it/s]
+Loading weights:  17%|█▋        | 50/291 [00:28<01:21,  2.97it/s]
+Loading weights:  18%|█▊        | 51/291 [00:28<01:37,  2.46it/s]
+Loading weights:  19%|█▊        | 54/291 [00:29<01:02,  3.79it/s]
+Loading weights:  19%|█▉        | 55/291 [00:29<00:59,  3.96it/s]
+Loading weights:  20%|█▉        | 58/291 [00:30<01:00,  3.87it/s]
+Loading weights:  20%|██        | 59/291 [00:30<01:16,  3.02it/s]
+Loading weights:  21%|██        | 60/291 [00:31<01:33,  2.48it/s]
+Loading weights:  22%|██▏       | 63/291 [00:31<00:58,  3.87it/s]
+Loading weights:  22%|██▏       | 64/291 [00:32<01:00,  3.78it/s]
+Loading weights:  23%|██▎       | 67/291 [00:32<00:55,  4.01it/s]
+Loading weights:  23%|██▎       | 68/291 [00:33<01:26,  2.58it/s]
+Loading weights:  24%|██▎       | 69/291 [00:34<01:40,  2.21it/s]
+Loading weights:  25%|██▍       | 72/291 [00:34<01:05,  3.32it/s]
+Loading weights:  25%|██▌       | 73/291 [00:35<01:02,  3.47it/s]
+Loading weights:  26%|██▌       | 76/291 [00:35<01:02,  3.45it/s]
+Loading weights:  26%|██▋       | 77/291 [00:36<01:17,  2.76it/s]
+Loading weights:  27%|██▋       | 78/291 [00:37<01:51,  1.91it/s]
+Loading weights:  28%|██▊       | 81/291 [00:38<01:08,  3.05it/s]
+Loading weights:  28%|██▊       | 82/291 [00:38<01:03,  3.27it/s]
+Loading weights:  29%|██▉       | 84/291 [00:38<00:46,  4.49it/s]
+Loading weights:  29%|██▉       | 85/291 [00:39<01:03,  3.23it/s]
+Loading weights:  30%|██▉       | 86/291 [00:39<01:29,  2.30it/s]
+Loading weights:  30%|██▉       | 87/291 [00:40<01:39,  2.05it/s]
+Loading weights:  31%|███       | 90/291 [00:40<00:56,  3.58it/s]
+Loading weights:  31%|███▏      | 91/291 [00:41<00:52,  3.79it/s]
+Loading weights:  32%|███▏      | 94/291 [00:41<00:53,  3.68it/s]
+Loading weights:  33%|███▎      | 95/291 [00:42<01:08,  2.88it/s]
+Loading weights:  33%|███▎      | 96/291 [00:43<01:21,  2.39it/s]
+Loading weights:  34%|███▍      | 99/291 [00:43<00:57,  3.37it/s]
+Loading weights:  35%|███▌      | 103/291 [00:44<00:46,  4.05it/s]
+Loading weights:  36%|███▌      | 104/291 [00:45<00:59,  3.16it/s]
+Loading weights:  36%|███▌      | 105/291 [00:45<01:11,  2.60it/s]
+Loading weights:  37%|███▋      | 108/291 [00:46<00:47,  3.83it/s]
+Loading weights:  37%|███▋      | 109/291 [00:46<00:46,  3.95it/s]
+Loading weights:  38%|███▊      | 110/291 [00:46<00:43,  4.17it/s]
+Loading weights:  38%|███▊      | 112/291 [00:47<00:49,  3.62it/s]
+Loading weights:  39%|███▉      | 113/291 [00:48<01:05,  2.74it/s]
+Loading weights:  39%|███▉      | 114/291 [00:48<01:17,  2.28it/s]
+Loading weights:  40%|████      | 117/291 [00:49<00:46,  3.73it/s]
+Loading weights:  41%|████      | 118/291 [00:49<00:44,  3.89it/s]
+Loading weights:  42%|████▏     | 121/291 [00:50<00:43,  3.89it/s]
+Loading weights:  42%|████▏     | 122/291 [00:50<00:56,  2.99it/s]
+Loading weights:  42%|████▏     | 123/291 [00:51<01:09,  2.41it/s]
+Loading weights:  43%|████▎     | 126/291 [00:51<00:49,  3.33it/s]
+Loading weights:  44%|████▎     | 127/291 [00:52<00:47,  3.48it/s]
+Loading weights:  44%|████▍     | 128/291 [00:52<00:41,  3.93it/s]
+Loading weights:  45%|████▍     | 130/291 [00:52<00:46,  3.48it/s]
+Loading weights:  45%|████▌     | 131/291 [00:53<01:01,  2.60it/s]
+Loading weights:  45%|████▌     | 132/291 [00:54<01:13,  2.17it/s]
+Loading weights:  46%|████▋     | 135/291 [00:54<00:49,  3.18it/s]
+Loading weights:  47%|████▋     | 136/291 [00:55<00:45,  3.41it/s]
+Loading weights:  48%|████▊     | 139/291 [00:55<00:41,  3.67it/s]
+Loading weights:  48%|████▊     | 140/291 [00:56<00:52,  2.86it/s]
+Loading weights:  48%|████▊     | 141/291 [00:57<01:03,  2.36it/s]
+Loading weights:  49%|████▉     | 143/291 [00:57<00:43,  3.40it/s]
+Loading weights:  49%|████▉     | 144/291 [00:58<01:19,  1.86it/s]
+Loading weights:  50%|████▉     | 145/291 [00:59<01:07,  2.17it/s]
+Loading weights:  51%|█████     | 148/291 [00:59<00:51,  2.79it/s]
+Loading weights:  51%|█████     | 149/291 [01:00<01:00,  2.36it/s]
+Loading weights:  52%|█████▏    | 150/291 [01:01<01:08,  2.06it/s]
+Loading weights:  53%|█████▎    | 153/291 [01:01<00:40,  3.38it/s]
+Loading weights:  53%|█████▎    | 154/291 [01:01<00:37,  3.62it/s]
+Loading weights:  54%|█████▍    | 157/291 [01:02<00:35,  3.75it/s]
+Loading weights:  54%|█████▍    | 158/291 [01:03<00:46,  2.89it/s]
+Loading weights:  55%|█████▍    | 159/291 [01:04<01:07,  1.96it/s]
+Loading weights:  56%|█████▌    | 162/291 [01:04<00:41,  3.13it/s]
+Loading weights:  56%|█████▌    | 163/291 [01:04<00:38,  3.33it/s]
+Loading weights:  57%|█████▋    | 166/291 [01:05<00:34,  3.61it/s]
+Loading weights:  57%|█████▋    | 167/291 [01:06<00:43,  2.86it/s]
+Loading weights:  58%|█████▊    | 168/291 [01:07<00:51,  2.41it/s]
+Loading weights:  59%|█████▉    | 171/291 [01:07<00:31,  3.83it/s]
+Loading weights:  59%|█████▉    | 172/291 [01:07<00:29,  4.04it/s]
+Loading weights:  60%|██████    | 175/291 [01:08<00:28,  4.04it/s]
+Loading weights:  60%|██████    | 176/291 [01:09<00:48,  2.36it/s]
+Loading weights:  61%|██████    | 177/291 [01:10<00:54,  2.10it/s]
+Loading weights:  62%|██████▏   | 180/291 [01:10<00:32,  3.42it/s]
+Loading weights:  62%|██████▏   | 181/291 [01:10<00:30,  3.63it/s]
+Loading weights:  63%|██████▎   | 184/291 [01:11<00:36,  2.90it/s]
+Loading weights:  64%|██████▎   | 185/291 [01:12<00:43,  2.44it/s]
+Loading weights:  64%|██████▍   | 186/291 [01:13<00:48,  2.18it/s]
+Loading weights:  65%|██████▍   | 189/291 [01:13<00:29,  3.46it/s]
+Loading weights:  65%|██████▌   | 190/291 [01:13<00:27,  3.62it/s]
+Loading weights:  66%|██████▋   | 193/291 [01:14<00:25,  3.80it/s]
+Loading weights:  67%|██████▋   | 194/291 [01:15<00:32,  2.96it/s]
+Loading weights:  67%|██████▋   | 195/291 [01:15<00:38,  2.50it/s]
+Loading weights:  68%|██████▊   | 198/291 [01:16<00:23,  3.91it/s]
+Loading weights:  68%|██████▊   | 199/291 [01:16<00:22,  4.06it/s]
+Loading weights:  69%|██████▉   | 202/291 [01:17<00:23,  3.83it/s]
+Loading weights:  70%|██████▉   | 203/291 [01:17<00:29,  2.98it/s]
+Loading weights:  70%|███████   | 204/291 [01:18<00:35,  2.45it/s]
+Loading weights:  71%|███████   | 207/291 [01:18<00:22,  3.72it/s]
+Loading weights:  71%|███████▏  | 208/291 [01:19<00:21,  3.88it/s]
+Loading weights:  73%|███████▎  | 211/291 [01:19<00:20,  3.91it/s]
+Loading weights:  73%|███████▎  | 212/291 [01:20<00:26,  3.03it/s]
+Loading weights:  73%|███████▎  | 213/291 [01:21<00:34,  2.26it/s]
+Loading weights:  74%|███████▍  | 216/291 [01:21<00:20,  3.61it/s]
+Loading weights:  75%|███████▍  | 217/291 [01:21<00:20,  3.56it/s]
+Loading weights:  76%|███████▌  | 220/291 [01:22<00:18,  3.88it/s]
+Loading weights:  76%|███████▌  | 221/291 [01:23<00:23,  3.00it/s]
+Loading weights:  76%|███████▋  | 222/291 [01:24<00:27,  2.52it/s]
+Loading weights:  77%|███████▋  | 225/291 [01:24<00:16,  3.92it/s]
+Loading weights:  78%|███████▊  | 226/291 [01:24<00:15,  4.07it/s]
+Loading weights:  79%|███████▊  | 229/291 [01:25<00:15,  3.97it/s]
+Loading weights:  79%|███████▉  | 230/291 [01:25<00:19,  3.13it/s]
+Loading weights:  79%|███████▉  | 231/291 [01:26<00:24,  2.50it/s]
+Loading weights:  80%|████████  | 233/291 [01:26<00:18,  3.22it/s]
+Loading weights:  80%|████████  | 234/291 [01:27<00:17,  3.26it/s]
+Loading weights:  81%|████████  | 235/291 [01:27<00:16,  3.32it/s]
+Loading weights:  82%|████████▏ | 238/291 [01:28<00:14,  3.74it/s]
+Loading weights:  82%|████████▏ | 239/291 [01:28<00:18,  2.85it/s]
+Loading weights:  82%|████████▏ | 240/291 [01:29<00:21,  2.36it/s]
+Loading weights:  84%|████████▎ | 243/291 [01:29<00:12,  3.79it/s]
+Loading weights:  84%|████████▍ | 244/291 [01:30<00:11,  3.94it/s]
+Loading weights:  85%|████████▍ | 247/291 [01:30<00:11,  3.98it/s]
+Loading weights:  85%|████████▌ | 248/291 [01:31<00:14,  2.92it/s]
+Loading weights:  86%|████████▌ | 249/291 [01:32<00:21,  1.92it/s]
+Loading weights:  87%|████████▋ | 252/291 [01:33<00:14,  2.68it/s]
+Loading weights:  87%|████████▋ | 253/291 [01:33<00:13,  2.73it/s]
+Loading weights:  88%|████████▊ | 256/291 [01:34<00:10,  3.26it/s]
+Loading weights:  88%|████████▊ | 257/291 [01:35<00:12,  2.69it/s]
+Loading weights:  89%|████████▊ | 258/291 [01:35<00:14,  2.27it/s]
+Loading weights:  90%|████████▉ | 261/291 [01:36<00:08,  3.63it/s]
+Loading weights:  90%|█████████ | 262/291 [01:36<00:08,  3.62it/s]
+Loading weights:  91%|█████████ | 265/291 [01:37<00:07,  3.26it/s]
+Loading weights:  91%|█████████▏| 266/291 [01:38<00:12,  1.94it/s]
+Loading weights:  92%|█████████▏| 267/291 [01:39<00:13,  1.80it/s]
+Loading weights:  93%|█████████▎| 270/291 [01:39<00:07,  2.92it/s]
+Loading weights:  93%|█████████▎| 271/291 [01:40<00:06,  3.15it/s]
+Loading weights:  94%|█████████▍| 274/291 [01:40<00:04,  3.44it/s]
+Loading weights:  95%|█████████▍| 275/291 [01:41<00:05,  2.74it/s]
+Loading weights:  95%|█████████▍| 276/291 [01:42<00:06,  2.33it/s]
+Loading weights:  96%|█████████▌| 279/291 [01:42<00:03,  3.67it/s]
+Loading weights:  96%|█████████▌| 280/291 [01:42<00:02,  3.77it/s]
+Loading weights:  97%|█████████▋| 283/291 [01:43<00:02,  3.70it/s]
+Loading weights:  98%|█████████▊| 284/291 [01:44<00:02,  2.89it/s]
+Loading weights:  98%|█████████▊| 285/291 [01:45<00:02,  2.41it/s]
+Loading weights:  99%|█████████▉| 288/291 [01:45<00:00,  3.78it/s]
+Loading weights:  99%|█████████▉| 289/291 [01:45<00:00,  3.96it/s]
+Loading weights: 100%|██████████| 291/291 [01:45<00:00,  2.76it/s]
+[transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (1084952 > 131072). Running this sequence through the model will result in indexing errors
+prefix 4096
+  prefix 4096 sample 0: 4.2s
+  prefix 4096 sample 1: 3.4s
+  prefix 4096 sample 2: 3.4s
+  prefix 4096 sample 3: 3.4s
+  prefix 4096 sample 4: 3.4s
+  prefix 4096 sample 5: 3.4s
+  prefix 4096 sample 6: 3.4s
+  prefix 4096 sample 7: 3.4s
+prefix 16384
+  prefix 16384 sample 0: 16.1s
+  prefix 16384 sample 1: 15.1s
+  prefix 16384 sample 2: 15.2s
+  prefix 16384 sample 3: 15.3s
+# M10 Q-int8 error: llama31-8b
+
+- Model `$KVQ_WORK/models/Llama-3.1-8B-Instruct`; NVIDIA A100-PCIE-40GB; torch 2.14.1+cu130, transformers 5.19.0
+- Corpus: 203 files, 1084952 tokens; last 128 positions scored per window
+- Every layer reads quantize-dequantize Q/K/V (whole window, chunk_q-like); KL is KL(bf16 || scheme) of the next-token distribution.
+
+## Prefix 4096 (8 windows)
+
+| scheme | KL mean | KL max | top-1 agree | dNLL |
+|---|---:|---:|---:|---:|
+| q8 | 0.000415 | 0.0163 | 99.22% | -0.0015 |
+| int8kv | 0.000389 | 0.00801 | 99.22% | -0.0005 |
+| int8kv_q8 | 0.000583 | 0.052 | 99.32% | -0.0007 |
+| int4kv | 0.00849 | 0.345 | 97.17% | +0.0095 |
+| int4kv_q8 | 0.0102 | 0.512 | 97.27% | +0.0098 |
+| int4kv_q8_norot | 0.00929 | 1.26 | 96.58% | +0.0093 |
+
+- `int8kv_q8` / `int8kv` KL = 1.50x; `int4kv_q8` / `int4kv` KL = 1.21x
+
+## Prefix 16384 (4 windows)
+
+| scheme | KL mean | KL max | top-1 agree | dNLL |
+|---|---:|---:|---:|---:|
+| q8 | 0.000691 | 0.0111 | 99.41% | +0.0026 |
+| int8kv | 0.000641 | 0.013 | 98.83% | -0.0009 |
+| int8kv_q8 | 0.000891 | 0.0166 | 99.22% | -0.0015 |
+| int4kv | 0.014 | 0.659 | 94.53% | +0.0323 |
+| int4kv_q8 | 0.0165 | 0.723 | 94.73% | +0.0239 |
+| int4kv_q8_norot | 0.0135 | 0.314 | 95.70% | +0.0388 |
+
+- `int8kv_q8` / `int8kv` KL = 1.39x; `int4kv_q8` / `int4kv` KL = 1.18x
+
+{"group": "server", "tag": "sglang-bf16-triton", "config": "sglang-bf16-triton", "engine": "sglang", "config_args": ["--attention-backend", "triton"], "extra_args": [], "ready": true, "ready_s": 110, "capacity_tokens": 121578, "default_backend": null, "mem_fraction_static": 0.823, "decode_graph_max_bs": 32, "error_tail": null, "time": "2026-12-12 13:57:42"}
+{"group": "m4", "config": "sglang-bf16-triton", "tag": "sglang-bf16-triton", "input_len": 16384, "output_len": 1024, "concurrency": 6, "num_prompts": 12, "seed": 2606, "capacity_tokens": 121578, "status": "ok", "retried": false, "foreign_pids": [], "telemetry": {"samples": 85, "temp_max": 65.0, "temp_mean": 55.4, "sm_clock_min": 1080.0, "sm_clock_median": 1290.0, "power_max": 297.88, "thermal_frac": 0.0, "power_cap_frac": 0.8117647058823529, "hw_slowdown_frac": 0.0}, "completed": 12, "duration": 73.50655629509129, "output_throughput": 167.16876179955915, "input_throughput": 2674.7001887929464, "request_throughput": 0.16325074394488198, "median_tpot_ms": 30.416305189659113, "mean_tpot_ms": 30.04434016668919, "p99_tpot_ms": 34.915844580613324, "median_ttft_ms": 5597.34729246702, "median_itl_ms": 23.867312585934997, "max_concurrent_requests": 12, "total_input_tokens": 196608, "total_output_tokens": 12288, "time": "2026-12-12 13:59:14"}
+{"group": "pool", "config": "sglang-bf16-triton", "tag": "sglang-bf16-triton", "input_len": 1024, "output_len": 1024, "concurrency": 1, "num_prompts": 8, "seed": 7, "capacity_tokens": 121578, "pool_tokens": 121578, "status": "ok", "retried": false, "foreign_pids": [], "telemetry": {"samples": 109, "temp_max": 72.0, "temp_mean": 66.4, "sm_clock_min": 1035.0, "sm_clock_median": 1290.0, "power_max": 266.93, "thermal_frac": 0.0, "power_cap_frac": 0.8807339449541285, "hw_slowdown_frac": 0.0}, "completed": 8, "duration": 109.17484891810454, "output_throughput": 75.03559731184124, "input_throughput": 75.03559731184124, "request_throughput": 0.07327695049984496, "median_tpot_ms": 13.255631424261772, "mean_tpot_ms": 13.253260452121875, "p99_tpot_ms": 13.28395188439916, "median_ttft_ms": 93.495131470263, "median_itl_ms": 13.254121062345803, "max_concurrent_requests": 2, "total_input_tokens": 8192, "total_output_tokens": 8192, "time": "2026-12-12 14:01:17"}
+{"group": "server", "tag": "sglang-int4-triton", "config": "sglang-int4-triton", "engine": "sglang", "config_args": ["--attention-backend", "triton", "--kv-cache-dtype", "int4_per_token_head"], "extra_args": [], "ready": true, "ready_s": 50, "capacity_tokens": 457705, "default_backend": null, "mem_fraction_static": 0.823, "decode_graph_max_bs": 32, "error_tail": null, "time": "2026-12-12 14:02:10"}
+{"group": "m4", "config": "sglang-int4-triton", "tag": "sglang-int4-triton", "input_len": 16384, "output_len": 1024, "concurrency": 6, "num_prompts": 12, "seed": 2606, "capacity_tokens": 457705, "status": "ok", "retried": false, "foreign_pids": [], "telemetry": {"samples": 77, "temp_max": 69.0, "temp_mean": 63.2, "sm_clock_min": 1065.0, "sm_clock_median": 1245.0, "power_max": 284.38, "thermal_frac": 0.0, "power_cap_frac": 0.8441558441558441, "hw_slowdown_frac": 0.0}, "completed": 12, "duration": 65.84498008782975, "output_throughput": 186.62014907756367, "input_throughput": 2985.9223852410187, "request_throughput": 0.18224623933355827, "median_tpot_ms": 24.507107523466598, "mean_tpot_ms": 23.072221437705824, "p99_tpot_ms": 30.924611716073294, "median_ttft_ms": 7825.088121462613, "median_itl_ms": 18.150705960579216, "max_concurrent_requests": 12, "total_input_tokens": 196608, "total_output_tokens": 12288, "time": "2026-12-12 14:03:33"}
+{"group": "m4", "config": "sglang-int4-triton", "tag": "sglang-int4-triton", "input_len": 16384, "output_len": 1024, "concurrency": 26, "num_prompts": 52, "seed": 2626, "capacity_tokens": 457705, "status": "ok", "retried": false, "foreign_pids": [], "telemetry": {"samples": 207, "temp_max": 78.0, "temp_mean": 72.8, "sm_clock_min": 1020.0, "sm_clock_median": 1140.0, "power_max": 292.21, "thermal_frac": 0.0, "power_cap_frac": 0.927536231884058, "hw_slowdown_frac": 0.0}, "completed": 52, "duration": 206.98990134801716, "output_throughput": 257.2492650763326, "input_throughput": 4115.988241221322, "request_throughput": 0.2512199854261061, "median_tpot_ms": 66.21281333283166, "mean_tpot_ms": 64.6688017952813, "p99_tpot_ms": 99.63296257326095, "median_ttft_ms": 35770.603418932296, "median_itl_ms": 35.152762895449996, "max_concurrent_requests": 52, "total_input_tokens": 851968, "total_output_tokens": 53248, "time": "2026-12-12 14:07:17"}
+{"group": "pool", "config": "sglang-int4-triton", "tag": "sglang-int4-triton", "input_len": 1024, "output_len": 1024, "concurrency": 1, "num_prompts": 8, "seed": 7, "capacity_tokens": 457705, "pool_tokens": 457705, "status": "ok", "retried": false, "foreign_pids": [], "telemetry": {"samples": 110, "temp_max": 75.0, "temp_mean": 72.2, "sm_clock_min": 1245.0, "sm_clock_median": 1275.0, "power_max": 259.03, "thermal_frac": 0.0, "power_cap_frac": 0.8818181818181818, "hw_slowdown_frac": 0.0}, "completed": 8, "duration": 110.22735387412831, "output_throughput": 74.31912054565578, "input_throughput": 74.31912054565578, "request_throughput": 0.07257726615786697, "median_tpot_ms": 13.382971938267051, "mean_tpot_ms": 13.38004633053256, "p99_tpot_ms": 13.39620566183113, "median_ttft_ms": 95.58786998968571, "median_itl_ms": 13.37874901946634, "max_concurrent_requests": 2, "total_input_tokens": 8192, "total_output_tokens": 8192, "time": "2026-12-12 14:09:21"}
+# M0 serving baselines
+
+- GPU NVIDIA A100-PCIE-40GB (driver 550.127.05, power limit 250.00 W, max SM 1410 MHz); CUDA forward compat: True
+- SGLang `c190683f7084`, torch 2.14.1 (CUDA 13.0), triton 3.8.0, flashinfer 0.7.2, sglang-kernel 0.4.10
+- vLLM env: 0.32.0 2.13.0+cu129 12.9
+
+## Servers
+
+| server | ready | load s | KV dtype | KV tokens | backend | mem fraction / util | decode graph max bs |
+|---|---|---:|---|---:|---|---:|---:|
+| sglang-bf16-triton | yes | 110 | auto | 121,578 | triton | 0.823 | 32 |
+| sglang-int4-triton | yes | 50 | int4_per_token_head | 457,705 | triton | 0.823 | 32 |
+
+## M4: BF16 vs fused INT4+RHT decode (Triton)
+
+| config | input | conc | prompts | out tok/s | median ITL ms | median TPOT ms | median TTFT ms | max temp C | min SM MHz | thermal | power cap | note |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| sglang-bf16-triton | 16384 | 6 | 12 | 167.2 | 23.87 | 30.42 | 5597 | 65 | 1080 | 0% | 81% |  |
+| sglang-int4-triton | 16384 | 6 | 12 | 186.6 | 18.15 | 24.51 | 7825 | 69 | 1065 | 0% | 84% |  |
+| sglang-int4-triton | 16384 | 26 | 52 | 257.2 | 35.15 | 66.21 | 35771 | 78 | 1020 | 0% | 93% |  |
+
+## Decode probe vs pool size (input 1024, concurrency 1)
+
+| config | pool tokens | median TPOT ms | out tok/s | max temp C | min SM MHz | thermal | power cap |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sglang-bf16-triton | 121,578 | 13.26 | 75.0 | 72 | 1035 | 0% | 88% |
+| sglang-int4-triton | 457,705 | 13.38 | 74.3 | 75 | 1245 | 0% | 88% |
+
+
+# M10 serving breakdown: decode vs prefill
+
+- decode-only (ITL) = concurrency / median ITL; decode-only (log) = median server `gen throughput` over clean steady-state Decode log lines.
+- prefill share is an upper-bound estimate: 1 - (prompts / concurrency) x output_len x ITL / duration.
+
+| config | in/out | conc | e2e out tok/s | decode-only tok/s (ITL) | decode-only tok/s (log, n) | median ITL ms | median TPOT ms | median TTFT ms | prefill share (est.) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sglang-bf16-triton | 16384/1024 | 6 | 167.2 | 251 | 251 (50) | 23.87 | 30.42 | 5597 | 34% |
+| sglang-bf16-triton | 1024/1024 | 1 | 75.0 | 75 | 75 (194) | 13.25 | 13.26 | 93 | 1% |
+| sglang-int4-triton | 16384/1024 | 6 | 186.6 | 331 | 331 (50) | 18.15 | 24.51 | 7825 | 44% |
+| sglang-int4-triton | 16384/1024 | 26 | 257.2 | 740 | 739 (50) | 35.15 | 66.21 | 35771 | 65% |
+| sglang-int4-triton | 1024/1024 | 1 | 74.3 | 75 | 75 (193) | 13.38 | 13.38 | 96 | 1% |
+
+## Ratios against sglang-bf16-triton
+
+| pair | e2e out tok/s | decode-only (ITL) | decode-only (log) | KV capacity |
+|---|---:|---:|---:|---:|
+| sglang-int4-triton @ 1 vs sglang-bf16-triton @ 1 | 0.99x | 0.99x | 0.99x | 3.76x |
+| sglang-int4-triton @ 6 vs sglang-bf16-triton @ 6 | 1.12x | 1.31x | 1.32x | 3.76x |
+
