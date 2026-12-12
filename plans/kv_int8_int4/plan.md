@@ -495,6 +495,28 @@ decode 是访存瓶颈：每步要读一遍权重，再读一遍所有请求的 
   3. Q int8 的精度代价（`m10_q_int8_error.py`，Qwen3-8B 与 Llama-3.1-8B）；
   4. 同一轮 BF16 / INT4 服务压测拆解（`m10_serve_breakdown.py`）。
 - **决策**（阈值是预设的，没有更强的依据）：`k_i8` 比 `base` 省下的时间不到 10%，就不做 IMMA，改做 tile / occupancy 调参（M3 设计第 5 步）；`int4kv_q8` 的 KL 超过 `int4kv` 的 1.2 倍，也不做。两项都通过，再把 `k_i8` 接入生产 kernel，验收看纯 decode 吞吐和 GSM8K / NIAH。
+- **结果**（`results/a100-40g/20261212-134155/`）：**decode 不做 IMMA**。
+  - oracle 有效：`base` 与生产 kernel 输出逐位相同（max |diff| = 0），耗时相同（140.3 us）。
+  - 反量化不是 decode 的瓶颈：`k_i8` 只省 4%（140.3 → 135.2 us），K 侧下限 `k_i8_raw` 也是 4%；V 侧改 int8 反而慢 3%；K、V 反量化全部去掉（`kv_i8_raw`，数值无意义）也只省 10%。
+  - 顺带验证了 PTX 解包：同样的 int8 方案改用普通类型转换（`k_i8_cast`）慢 12%。
+  - 瓶颈是延迟：ncu 锁到 765 MHz 后 INT4 慢 1.52 倍（BF16 1.06 倍，纯 SM 瓶颈约 1.84 倍），DRAM 37%、SM 43%，255 个寄存器、occupancy 11%。去掉全部反量化后 warp 指令少 31%，时间只少 7–10%。Stage 2 只有 12 个 CTA，ncu 下约占 8%。
+  - Q int8 的精度：`int4kv_q8` / `int4kv` 的 KL 在 Qwen3-8B 上是 0.96× / 0.99×（4k / 16k），Llama-3.1-8B 上是 1.21× / 1.18×，在门槛附近；窗口只有 8 / 4 个，这个差异在噪声范围内。Q int8 本身的 KL（0.0004–0.0008）比 INT4 KV 小一个数量级。
+  - 同一轮压测与 M4 一致：并发 26 端到端 257.2 tok/s（BF16 并发 6 的 1.54×），纯 decode 740 tok/s（2.95×）。
+- **端到端的账**（并发 26，52 个请求共 207 s）：prefill 约 137 s（66%，下面逐 chunk 相加；`m10_serve_breakdown.py` 的独立估计是 65%），decode 约 70 s。attention 每步约 21.8 ms（ITL 35.15 ms 减去 1k 探测的 13.4 ms）。
+  - `k_i8` 接入生产：每步省约 0.9 ms，端到端约 +0.9%。
+  - decode kernel 做到 BF16 的带宽利用率（82%）：每步省约 8.8 ms，端到端约 +9.5%。这是 decode kernel 全部的余量。
+- **新发现：INT4 让 prefill 慢了 18%**。数据来自服务日志里前后都是 prefill 的行：统计在 forward 结束后打印，所以每行的 input throughput 就是本 chunk 的速度；`#pending-token` 含当前请求的剩余部分，用它定 chunk 的前缀长度。每格 11–64 个样本，取中位数；除了每个服务的第一个 chunk（前面有空闲时间），其余样本都在中位数的 ±4% 以内。
+
+  | chunk 的前缀长度 | 0 | 4k | 8k | 12k | 每个 16k 请求 |
+  |---|---:|---:|---:|---:|---:|
+  | BF16（triton） | 364 ms | 495 ms | 629 ms | 746 ms | 2.23 s |
+  | INT4 | 379 ms | 575 ms | 739 ms | 937 ms | 2.63 s |
+  | INT4 / BF16 | 1.04× | 1.16× | 1.18× | 1.26× | 1.18× |
+
+  - 随前缀长度变化的只有读前缀的 attention：每多 4k 前缀，BF16 多 127 ms，INT4 多 186 ms，读量化前缀慢 46%（折合约 78 vs 53 TFLOPS）。prefill 的 attention 受算力限制，逐元素反量化藏不到访存后面，和 decode 正好相反。
+  - 拉平到 BF16：52 × 0.40 s ≈ 21 s，端到端约 +11%，与 decode kernel 的全部余量相当，是 `k_i8` 的十倍以上。
+  - 可能的原因（未验证）：extend 的前缀阶段没有按 GQA 分组，每个 KV tile 被同组 4 个 Q head 各解包一次；为避免寄存器溢出，N tile 用 64（BF16 用 128）；V 侧的 `p_v` 缩放和 zero-point 求和在 score 上多一轮逐元素计算。要先用 kernel 级微基准和 oracle 确认。
+- **还缺的基线**：16k 输入、1k 输出没有测过 `sglang-bf16-flashinfer`（A100 上的默认后端）。阶段 0（16k 输入、256 输出，并发 6）里 flashinfer 比 triton 快 1.2 倍。1.54× 是同后端的对比，对默认配置的倍数要补测（见第 7 节风险表）。
 
 ## 5. 实现顺序
 
@@ -513,7 +535,7 @@ decode 是访存瓶颈：每步要读一遍权重，再读一遍所有请求的 
    │
 阶段 4  M5 评测与 vLLM 对照、M9 分析      A100-40G
    │
-阶段 4b M10 预检 → 视结果做 IMMA decode   A100-40G   ← stage4_m10_precheck_runbook.md
+阶段 4b M10 预检（已完成：decode 不做 IMMA；INT4 prefill 慢 18%）   ← results/a100-40g/20261212-134155
    │
 阶段 5  M7 → M8，按时间决定
 ```
